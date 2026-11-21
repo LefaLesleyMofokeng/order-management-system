@@ -1,0 +1,26 @@
+# Lessons learned
+
+## Race condition on stock
+Twenty simultaneous buyers for 3 mugs produced 20 accepted orders. The code read
+the stock, checked it, then wrote it back, and other requests slipped in between
+(a lost update). Fixed with SELECT ... FOR UPDATE row locking, locking products in a
+fixed order (by id) to prevent deadlocks. A concurrency test now guards this.
+
+## localhost versus 127.0.0.1 on Windows
+Every database connection took about 130 seconds when the connection string used
+localhost, because it resolved to the IPv6 address first while the Docker port was
+published on IPv4 only. Using 127.0.0.1 brought it down to 0.05 seconds. I found it
+by timing each layer separately.
+
+## Leftover processes holding a port
+uvicorn --reload left an orphaned process on port 8000, so a new server could not
+start and requests went to a stale copy. Found with Get-NetTCPConnection and fixed
+with Stop-Process.
+
+## Tests against a real database
+Locking and constraints are behaviours of PostgreSQL itself, so the tests run
+against a separate shop_test database (with a safety check on its name), not a fake.
+
+## Files in the wrong folder
+pytest could not find my fixtures because conftest.py was created in a nested
+tests/tests folder. Checking the path, not the code, found it.
