@@ -24,3 +24,11 @@ against a separate shop_test database (with a safety check on its name), not a f
 ## Files in the wrong folder
 pytest could not find my fixtures because conftest.py was created in a nested
 tests/tests folder. Checking the path, not the code, found it.
+
+## Idempotency claim returned "inserted" when nothing was inserted
+INSERT ... ON CONFLICT DO NOTHING through the ORM class reported rowcount 1 even when
+the row already existed, so repeated Idempotency-Keys were never recognised. Other layers
+(order lock, active-payment check, partial unique index) still prevented double charges,
+which hid the bug. Tests of replay behaviour found it. Fixed by inserting through the
+plain table with RETURNING and treating "no row returned" as "key already used".
+

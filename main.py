@@ -1,20 +1,34 @@
 import os
 import time
+from typing import Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from database import get_db
-from models import Order, OrderItem, Product
+from models import Order, OrderEvent, OrderItem, Payment, Product
+from order_logic import (
+    InvalidTransition,
+    OrderNotFound,
+    PaymentInProgress,
+    cancel_order,
+    change_status,
+    lock_order,
+)
+from payments import pay_order, process_refunds_for_order
 
 app = FastAPI(title="Order Management System")
 
 EMAIL_PATTERN = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
 
-# Demo only: a pause that widens the gap in which the race can happen
+# Demo only: a pause that widens the gap in which races can happen
 DEMO_DELAY_SECONDS = float(os.getenv("DEMO_DELAY_SECONDS", "0"))
+
+# Temporary helper endpoint until payments exist (switched on in .env)
+DEV_ENDPOINTS = os.getenv("ENABLE_DEV_ENDPOINTS", "false").lower() == "true"
 
 
 class OrderItemIn(BaseModel):
@@ -25,6 +39,14 @@ class OrderItemIn(BaseModel):
 class OrderIn(BaseModel):
     customer_email: str = Field(pattern=EMAIL_PATTERN, max_length=200)
     items: list[OrderItemIn] = Field(min_length=1, max_length=20)
+
+
+class DevStatusIn(BaseModel):
+    status: Literal["shipped", "delivered"]  # 'paid' is only reachable by really paying
+
+
+class PayIn(BaseModel):
+    payment_token: str = Field(pattern=r"^tok_[a-z_]+$", max_length=40)
 
 
 def order_to_dict(order: Order) -> dict:
@@ -84,6 +106,9 @@ def create_order(order_in: OrderIn, db: Session = Depends(get_db)):
     by_sku = {product.sku: product for product in products}
 
     order = Order(customer_email=order_in.customer_email, status="pending")
+    order.events.append(
+        OrderEvent(from_status=None, to_status="pending", note="order created")
+    )
     total = 0
 
     for sku, quantity in wanted.items():
@@ -125,3 +150,84 @@ def get_order(order_id: int, db: Session = Depends(get_db)):
 def list_orders(limit: int = Query(10, ge=1, le=50), db: Session = Depends(get_db)):
     orders = db.scalars(select(Order).order_by(Order.id.desc()).limit(limit)).all()
     return [order_to_dict(order) for order in orders]
+
+
+@app.get("/orders/{order_id}/events")
+def get_order_events(order_id: int, db: Session = Depends(get_db)):
+    if db.get(Order, order_id) is None:
+        raise HTTPException(status_code=404, detail="Order not found")
+    events = db.scalars(
+        select(OrderEvent).where(OrderEvent.order_id == order_id).order_by(OrderEvent.id)
+    ).all()
+    return [
+        {
+            "from": event.from_status,
+            "to": event.to_status,
+            "note": event.note,
+            "at": event.created_at,
+        }
+        for event in events
+    ]
+
+
+@app.post("/orders/{order_id}/cancel")
+def cancel(order_id: int, db: Session = Depends(get_db)):
+    try:
+        order = cancel_order(db, order_id)
+    except OrderNotFound:
+        raise HTTPException(status_code=404, detail="Order not found")
+    except PaymentInProgress:
+        raise HTTPException(
+            status_code=409,
+            detail="A payment for this order is still being settled. Try again shortly.",
+        )
+    except InvalidTransition as error:
+        raise HTTPException(status_code=409, detail=str(error))
+    # Best effort: if the provider is down, the reconciler finishes the refund later
+    process_refunds_for_order(db, order_id)
+    return order_to_dict(order)
+
+@app.post("/dev/orders/{order_id}/status")
+def dev_set_status(order_id: int, body: DevStatusIn, db: Session = Depends(get_db)):
+    """Temporary helper: moves an order along the state machine by hand."""
+    if not DEV_ENDPOINTS:
+        raise HTTPException(status_code=404, detail="Not found")
+    try:
+        order = lock_order(db, order_id)
+        change_status(db, order, body.status, note="set by hand (dev endpoint)")
+    except OrderNotFound:
+        raise HTTPException(status_code=404, detail="Order not found")
+    except InvalidTransition as error:
+        raise HTTPException(status_code=409, detail=str(error))
+    db.commit()
+    db.refresh(order)
+    return order_to_dict(order)
+
+@app.post("/orders/{order_id}/pay")
+def pay(
+    order_id: int,
+    body: PayIn,
+    idempotency_key: str = Header(..., min_length=8, max_length=100),
+    db: Session = Depends(get_db),
+):
+    http_status, content, replayed = pay_order(db, order_id, idempotency_key, body.payment_token)
+    headers = {"Idempotent-Replay": "true"} if replayed else None
+    return JSONResponse(status_code=http_status, content=content, headers=headers)
+
+@app.get("/orders/{order_id}/payments")
+def get_order_payments(order_id: int, db: Session = Depends(get_db)):
+    if db.get(Order, order_id) is None:
+        raise HTTPException(status_code=404, detail="Order not found")
+    rows = db.scalars(
+        select(Payment).where(Payment.order_id == order_id).order_by(Payment.id)
+    ).all()
+    return [
+        {
+            "id": p.id,
+            "status": p.status,
+            "amount_cents": p.amount_cents,
+            "provider_reference": p.provider_reference,
+            "failure_reason": p.failure_reason,
+        }
+        for p in rows
+    ]
