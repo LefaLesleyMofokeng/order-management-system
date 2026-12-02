@@ -5,11 +5,11 @@ from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from database import get_db
-from models import Order, OrderEvent, OrderItem, Payment, Product
+from models import Notification, Order, OrderEvent, OrderItem, OutboxEvent, Payment, Product
 from order_logic import (
     InvalidTransition,
     OrderNotFound,
@@ -18,6 +18,7 @@ from order_logic import (
     change_status,
     lock_order,
 )
+from outbox import add_outbox_event
 from payments import pay_order, process_refunds_for_order
 
 app = FastAPI(title="Order Management System")
@@ -133,6 +134,8 @@ def create_order(order_in: OrderIn, db: Session = Depends(get_db)):
 
     order.total_cents = total
     db.add(order)
+    db.flush()  # gives the order its id
+    add_outbox_event(db, "order.created", order)  # saved together with the order
     db.commit()  # the commit releases the locks
     db.refresh(order)
     return order_to_dict(order)
@@ -231,3 +234,32 @@ def get_order_payments(order_id: int, db: Session = Depends(get_db)):
         }
         for p in rows
     ]
+
+
+@app.get("/orders/{order_id}/notifications")
+def get_order_notifications(order_id: int, db: Session = Depends(get_db)):
+    if db.get(Order, order_id) is None:
+        raise HTTPException(status_code=404, detail="Order not found")
+    rows = db.scalars(
+        select(Notification).where(Notification.order_id == order_id).order_by(Notification.id)
+    ).all()
+    return [
+        {"kind": n.kind, "subject": n.subject, "to": n.customer_email} for n in rows
+    ]
+
+
+@app.get("/outbox/stats")
+def outbox_stats(db: Session = Depends(get_db)):
+    pending = db.scalar(
+        select(func.count()).select_from(OutboxEvent).where(OutboxEvent.published_at.is_(None))
+    )
+    published = db.scalar(
+        select(func.count()).select_from(OutboxEvent).where(OutboxEvent.published_at.is_not(None))
+    )
+    last_error = db.scalar(
+        select(OutboxEvent.last_error)
+        .where(OutboxEvent.published_at.is_(None), OutboxEvent.last_error.is_not(None))
+        .order_by(OutboxEvent.id)
+        .limit(1)
+    )
+    return {"pending": pending, "published": published, "last_error": last_error}

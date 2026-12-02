@@ -5,6 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from models import Order, OrderEvent, Payment, Product
+from outbox import add_outbox_event
 
 # Demo only: a pause that makes races easy to reproduce in tests
 DEMO_DELAY_SECONDS = float(os.getenv("DEMO_DELAY_SECONDS", "0"))
@@ -63,6 +64,7 @@ def change_status(db: Session, order: Order, new_status: str, note: str | None =
         )
     )
     order.status = new_status
+    add_outbox_event(db, f"order.{new_status}", order)  # saved together with the status change
 
 
 def cancel_order(db: Session, order_id: int) -> Order:

@@ -32,3 +32,14 @@ the row already existed, so repeated Idempotency-Keys were never recognised. Oth
 which hid the bug. Tests of replay behaviour found it. Fixed by inserting through the
 plain table with RETURNING and treating "no row returned" as "key already used".
 
+## The dual-write problem and the outbox
+Updating the database and then sending a message to Redis can lose the message if the
+server crashes in between. Instead, the event is saved in an outbox table in the SAME
+transaction as the change. A relay publishes unpublished rows to Celery (SELECT ... FOR
+UPDATE SKIP LOCKED, oldest first, stopping at the first failure to keep order) and marks
+them published afterwards. If Redis is down, events wait in the table and orders keep working.
+
+## At-least-once delivery needs idempotent consumers
+The relay may publish an event twice (crash after publishing, before marking). Consumers
+claim each event with INSERT ... ON CONFLICT DO NOTHING RETURNING, in the same transaction
+as their work, so duplicates are ignored and a failed attempt can be retried cleanly.

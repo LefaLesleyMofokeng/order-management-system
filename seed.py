@@ -3,7 +3,18 @@ import sys
 from sqlalchemy import delete, func, select, update
 
 from database import SessionLocal, engine
-from models import Base, IdempotencyKey, Order, OrderEvent, OrderItem, Payment, Product
+from models import (
+    Base,
+    IdempotencyKey,
+    Notification,
+    Order,
+    OrderEvent,
+    OrderItem,
+    OutboxEvent,
+    Payment,
+    ProcessedEvent,
+    Product,
+)
 
 PRODUCTS = [
     ("MOUSE-001", "Wireless Mouse", 24999, 10),
@@ -31,6 +42,9 @@ def reset():
     """Delete all orders and put every product back to its starting stock."""
     seed()  # makes sure the tables and products exist first
     with SessionLocal() as db:
+        db.execute(delete(Notification))
+        db.execute(delete(ProcessedEvent))
+        db.execute(delete(OutboxEvent))
         db.execute(delete(IdempotencyKey))
         db.execute(delete(Payment))
         db.execute(delete(OrderEvent))
@@ -47,3 +61,4 @@ if __name__ == "__main__":
         reset()
     else:
         seed()
+        

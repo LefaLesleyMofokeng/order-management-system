@@ -116,8 +116,8 @@ def fresh_data(create_schema):
     with engine.begin() as conn:
         conn.execute(
             text(
-                "TRUNCATE idempotency_keys, payments, order_events, order_items, "
-                "orders, products RESTART IDENTITY CASCADE"
+                "TRUNCATE notifications, processed_events, outbox_events, idempotency_keys, "
+                "payments, order_events, order_items, orders, products RESTART IDENTITY CASCADE"
             )
         )
     with SessionLocal() as db:
@@ -138,3 +138,4 @@ def fake_provider(monkeypatch):
 @pytest.fixture
 def client():
     return TestClient(main.app)
+

@@ -64,6 +64,7 @@ class OrderEvent(Base):
 
     order: Mapped["Order"] = relationship(back_populates="events")
 
+
 class Payment(Base):
     __tablename__ = "payments"
     __table_args__ = (
@@ -98,6 +99,54 @@ class IdempotencyKey(Base):
     state: Mapped[str] = mapped_column(String(20), default="in_progress")
     response_status: Mapped[int | None]
     response_body: Mapped[dict | None] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
+
+
+class OutboxEvent(Base):
+    """An event waiting to be delivered. Saved in the same transaction as the change."""
+
+    __tablename__ = "outbox_events"
+    __table_args__ = (
+        # Makes "find the unpublished events" fast, however big the table grows
+        Index("outbox_unpublished", "id", postgresql_where=text("published_at IS NULL")),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    event_type: Mapped[str] = mapped_column(String(40))
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"))
+    payload: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    attempts: Mapped[int] = mapped_column(default=0)
+    last_error: Mapped[str | None] = mapped_column(String(200))
+
+
+class ProcessedEvent(Base):
+    """Which events a consumer has already handled (this is what makes it idempotent)."""
+
+    __tablename__ = "processed_events"
+
+    event_id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    consumer: Mapped[str] = mapped_column(String(40), primary_key=True)
+    processed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
+
+
+class Notification(Base):
+    """A pretend email, saved instead of sent, so we can see what customers would receive."""
+
+    __tablename__ = "notifications"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"))
+    customer_email: Mapped[str] = mapped_column(String(200))
+    kind: Mapped[str] = mapped_column(String(40))
+    subject: Mapped[str] = mapped_column(String(200))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )
