@@ -116,10 +116,13 @@ def fresh_data(create_schema):
     with engine.begin() as conn:
         conn.execute(
             text(
-                "TRUNCATE notifications, processed_events, outbox_events, idempotency_keys, "
-                "payments, order_events, order_items, orders, products RESTART IDENTITY CASCADE"
+                "TRUNCATE shipment_updates, shipments, notifications, processed_events, "
+                "outbox_events, idempotency_keys, payments, order_events, order_items, "
+                "orders, products RESTART IDENTITY CASCADE"
             )
         )
+            
+        
     with SessionLocal() as db:
         for sku, name, price_cents, stock in STARTING_PRODUCTS:
             db.add(Product(sku=sku, name=name, price_cents=price_cents, stock=stock))

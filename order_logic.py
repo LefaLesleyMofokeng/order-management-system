@@ -4,7 +4,7 @@ import time
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from models import Order, OrderEvent, Payment, Product
+from models import Order, OrderEvent, Payment, Product, Shipment
 from outbox import add_outbox_event
 
 # Demo only: a pause that makes races easy to reproduce in tests
@@ -33,6 +33,10 @@ class InvalidTransition(Exception):
 
 class PaymentInProgress(Exception):
     """A payment for this order has not been settled yet."""
+
+
+class ShipmentInProgress(Exception):
+    """The order has already been handed to shipping."""
 
 
 def lock_order(db: Session, order_id: int) -> Order:
@@ -86,6 +90,11 @@ def cancel_order(db: Session, order_id: int) -> Order:
     )
     if in_flight is not None:
         raise PaymentInProgress(order.id)
+    
+    # Once a shipment exists, cancelling would need the courier to stop the parcel
+    has_shipment = db.scalar(select(Shipment.id).where(Shipment.order_id == order.id))
+    if has_shipment is not None:
+        raise ShipmentInProgress(order.id)
 
     change_status(db, order, "cancelled", note="cancelled by customer")
     time.sleep(DEMO_DELAY_SECONDS)  # demo only

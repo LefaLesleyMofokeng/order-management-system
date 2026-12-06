@@ -14,6 +14,8 @@ from models import (
     Payment,
     ProcessedEvent,
     Product,
+    Shipment,
+    ShipmentUpdate,
 )
 
 PRODUCTS = [
@@ -42,6 +44,8 @@ def reset():
     """Delete all orders and put every product back to its starting stock."""
     seed()  # makes sure the tables and products exist first
     with SessionLocal() as db:
+        db.execute(delete(ShipmentUpdate))
+        db.execute(delete(Shipment))
         db.execute(delete(Notification))
         db.execute(delete(ProcessedEvent))
         db.execute(delete(OutboxEvent))

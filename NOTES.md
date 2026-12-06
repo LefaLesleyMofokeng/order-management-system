@@ -43,3 +43,15 @@ them published afterwards. If Redis is down, events wait in the table and orders
 The relay may publish an event twice (crash after publishing, before marking). Consumers
 claim each event with INSERT ... ON CONFLICT DO NOTHING RETURNING, in the same transaction
 as their work, so duplicates are ignored and a failed attempt can be retried cleanly.
+
+## Webhooks misbehave: sign, dedupe, order
+Courier updates can be forged, duplicated and out of order. I verify an HMAC signature
+over the raw body, dedupe by the courier's event id (INSERT ... ON CONFLICT DO NOTHING
+RETURNING), and only apply an update that moves the shipment forward (a rank per status).
+Stale updates are stored with applied = false. If "delivered" arrives first, the order
+still passes through "shipped", so every transition and its outbox event is recorded.
+
+## Cancel versus ship
+The shipping consumer checks the order's CURRENT status under the order lock, and cancel
+is refused once a shipment exists. Whoever takes the lock first wins, and both outcomes
+are safe.

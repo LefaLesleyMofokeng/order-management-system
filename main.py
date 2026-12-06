@@ -1,25 +1,40 @@
+import hashlib
+import hmac
 import os
 import time
+from datetime import datetime
 from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from database import get_db
-from models import Notification, Order, OrderEvent, OrderItem, OutboxEvent, Payment, Product
+from models import (
+    Notification,
+    Order,
+    OrderEvent,
+    OrderItem,
+    OutboxEvent,
+    Payment,
+    Product,
+    Shipment,
+    ShipmentUpdate,
+)
 from order_logic import (
     InvalidTransition,
     OrderNotFound,
     PaymentInProgress,
+    ShipmentInProgress,
     cancel_order,
     change_status,
     lock_order,
 )
 from outbox import add_outbox_event
 from payments import pay_order, process_refunds_for_order
+from shipping import apply_courier_update
 
 app = FastAPI(title="Order Management System")
 
@@ -31,6 +46,7 @@ DEMO_DELAY_SECONDS = float(os.getenv("DEMO_DELAY_SECONDS", "0"))
 # Temporary helper endpoint until payments exist (switched on in .env)
 DEV_ENDPOINTS = os.getenv("ENABLE_DEV_ENDPOINTS", "false").lower() == "true"
 
+COURIER_WEBHOOK_SECRET = os.getenv("COURIER_WEBHOOK_SECRET", "dev-courier-secret")
 
 class OrderItemIn(BaseModel):
     sku: str = Field(min_length=1, max_length=40)
@@ -48,6 +64,13 @@ class DevStatusIn(BaseModel):
 
 class PayIn(BaseModel):
     payment_token: str = Field(pattern=r"^tok_[a-z_]+$", max_length=40)
+
+
+class CourierUpdateIn(BaseModel):
+    event_id: str = Field(min_length=1, max_length=60)
+    tracking_number: str = Field(min_length=1, max_length=40)
+    status: Literal["picked_up", "in_transit", "out_for_delivery", "delivered"]
+    occurred_at: datetime
 
 
 def order_to_dict(order: Order) -> dict:
@@ -184,11 +207,17 @@ def cancel(order_id: int, db: Session = Depends(get_db)):
             status_code=409,
             detail="A payment for this order is still being settled. Try again shortly.",
         )
+    except ShipmentInProgress:
+        raise HTTPException(
+            status_code=409,
+            detail="This order has already been handed to shipping and can no longer be cancelled.",
+        )
     except InvalidTransition as error:
         raise HTTPException(status_code=409, detail=str(error))
     # Best effort: if the provider is down, the reconciler finishes the refund later
     process_refunds_for_order(db, order_id)
     return order_to_dict(order)
+
 
 @app.post("/dev/orders/{order_id}/status")
 def dev_set_status(order_id: int, body: DevStatusIn, db: Session = Depends(get_db)):
@@ -263,3 +292,54 @@ def outbox_stats(db: Session = Depends(get_db)):
         .limit(1)
     )
     return {"pending": pending, "published": published, "last_error": last_error}
+
+
+async def raw_body(request: Request) -> bytes:
+    return await request.body()
+
+
+@app.post("/webhooks/courier")
+def courier_webhook(
+    body: bytes = Depends(raw_body),
+    x_signature: str | None = Header(None),
+    db: Session = Depends(get_db),
+):
+    # 1. Is this really the courier? Check the signature of the exact bytes we received.
+    expected = "sha256=" + hmac.new(COURIER_WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
+    if not x_signature or not hmac.compare_digest(expected, x_signature):
+        raise HTTPException(status_code=401, detail="Invalid signature")
+
+    # 2. Only now do we trust and read the content
+    try:
+        update = CourierUpdateIn.model_validate_json(body)
+    except ValidationError:
+        raise HTTPException(status_code=422, detail="Invalid update")
+
+    result = apply_courier_update(
+        db, update.event_id, update.tracking_number, update.status, update.occurred_at
+    )
+    if result == "unknown_shipment":
+        raise HTTPException(status_code=404, detail="Unknown tracking number")
+    # Duplicates and stale updates are still answered with 200: the courier did nothing wrong
+    return {"result": result}
+
+
+@app.get("/orders/{order_id}/shipment")
+def get_order_shipment(order_id: int, db: Session = Depends(get_db)):
+    if db.get(Order, order_id) is None:
+        raise HTTPException(status_code=404, detail="Order not found")
+    shipment = db.scalar(select(Shipment).where(Shipment.order_id == order_id))
+    if shipment is None:
+        raise HTTPException(status_code=404, detail="No shipment yet")
+    updates = db.scalars(
+        select(ShipmentUpdate)
+        .where(ShipmentUpdate.shipment_id == shipment.id)
+        .order_by(ShipmentUpdate.received_at)
+    ).all()
+    return {
+        "tracking_number": shipment.tracking_number,
+        "status": shipment.status,
+        "updates": [
+            {"event_id": u.event_id, "status": u.status, "applied": u.applied} for u in updates
+        ],
+    }
