@@ -6,11 +6,12 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from models import Shipment, ShipmentUpdate
+from models import ProcessedEvent, Shipment, ShipmentUpdate
 from order_logic import change_status, lock_order
 
 COURIER_URL = os.getenv("COURIER_URL", "http://127.0.0.1:9100")
 COURIER_TIMEOUT_SECONDS = 3
+CONSUMER = "shipping"
 
 # The function that makes the HTTP call. Tests replace it with a fake.
 _post = requests.post
@@ -55,7 +56,7 @@ def ensure_pickup(db: Session, shipment_id: int) -> None:
     db.commit()
 
 
-def process_event(db: Session, event: dict) -> str:
+def _process(db: Session, event: dict) -> str:
     """The shipping consumer: when an order is paid, create its shipment and ask for a pickup."""
     if event["type"] != "order.paid":
         return "ignored"
@@ -79,6 +80,19 @@ def process_event(db: Session, event: dict) -> str:
     shipment_id = inserted or db.scalar(select(Shipment.id).where(Shipment.order_id == order_id))
     ensure_pickup(db, shipment_id)
     return "created" if inserted else "exists"
+
+
+def process_event(db: Session, event: dict) -> str:
+    """The shipping consumer. Records that it has finished with the event (for the re-drive check)."""
+    result = _process(db, event)  # raises if anything goes wrong, so no marker is written
+    marker = ProcessedEvent.__table__
+    db.execute(
+        pg_insert(marker)
+        .values(event_id=event["id"], consumer=CONSUMER)
+        .on_conflict_do_nothing(index_elements=["event_id", "consumer"])
+    )
+    db.commit()
+    return result
 
 
 def retry_pickups(db: Session, min_age_seconds: float = 10) -> int:
