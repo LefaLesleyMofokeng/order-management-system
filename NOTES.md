@@ -55,3 +55,20 @@ still passes through "shipped", so every transition and its outbox event is reco
 The shipping consumer checks the order's CURRENT status under the order lock, and cancel
 is refused once a shipment exists. Whoever takes the lock first wins, and both outcomes
 are safe.
+
+## Published is not processed
+The relay marks an event published when Redis accepts it, but Redis can lose a message
+(a restart without persistence, a worker killed holding it). Every consumer records "done
+with event N", and a re-drive sweep republishes events that were published long ago but
+never finished. Redis also runs with appendonly persistence. Consumers are idempotent,
+so repeats are harmless.
+
+## Invariants and chaos testing
+I wrote down the facts that must always hold (stock adds up, no double charge, no cancelled
+order with a succeeded payment, every status change has exactly one event, shipments agree
+with orders, updates only move forward) and the extra facts that must hold once the system
+has settled. A seeded chaos test performs 200 random actions with faults injected (provider
+timeouts, courier outages, a broker that goes down or loses messages, consumers crashing,
+duplicate and out-of-order updates), then lets everything settle and checks the invariants
+and that the provider's charges and refunds match my records. A live load script does the
+same to the real system while I kill processes.
