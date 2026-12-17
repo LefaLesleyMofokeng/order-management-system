@@ -72,3 +72,11 @@ timeouts, courier outages, a broker that goes down or loses messages, consumers 
 duplicate and out-of-order updates), then lets everything settle and checks the invariants
 and that the provider's charges and refunds match my records. A live load script does the
 same to the real system while I kill processes.
+
+## Liveness, readiness and tracing
+/health says the process is alive and never touches the database; /ready checks the
+database and returns 503 when it is unreachable. Every request gets an X-Request-ID
+(validated against a safe pattern, otherwise generated). The id is stored in the outbox
+payload, so the worker's JSON log lines carry the id of the request that caused the work,
+and one search follows an order through the API and the worker. The app refuses to start
+with an empty webhook secret instead of running insecurely.
