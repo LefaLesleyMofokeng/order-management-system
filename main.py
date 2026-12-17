@@ -1,17 +1,21 @@
 import hashlib
 import hmac
+import logging
 import os
+import re
 import time
+import uuid
 from datetime import datetime
 from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
-from database import get_db
+from database import engine, get_db
+from logging_setup import configure_logging, request_id_var
 from models import (
     Notification,
     Order,
@@ -38,6 +42,38 @@ from shipping import apply_courier_update
 
 app = FastAPI(title="Order Management System")
 
+configure_logging("api")
+http_logger = logging.getLogger("http")
+
+# Only ids made of safe characters are accepted, so nobody can inject odd text into our logs
+REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+@app.middleware("http")
+async def add_request_id(request: Request, call_next):
+    """Give every request an id, keep it in the logs, and hand it back to the caller."""
+    request_id = request.headers.get("X-Request-ID", "")
+    if not REQUEST_ID_PATTERN.match(request_id):
+        request_id = uuid.uuid4().hex[:12]  # missing or unsafe: make our own
+    token = request_id_var.set(request_id)
+    started = time.perf_counter()
+    try:
+        response = await call_next(request)
+    finally:
+        request_id_var.reset(token)
+    response.headers["X-Request-ID"] = request_id
+    http_logger.info(
+        "request",
+        extra={
+            "request_id": request_id,
+            "method": request.method,
+            "path": request.url.path,
+            "status": response.status_code,
+            "duration_ms": round((time.perf_counter() - started) * 1000),
+        },
+    )
+    return response
+
 EMAIL_PATTERN = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
 
 # Demo only: a pause that widens the gap in which races can happen
@@ -47,6 +83,9 @@ DEMO_DELAY_SECONDS = float(os.getenv("DEMO_DELAY_SECONDS", "0"))
 DEV_ENDPOINTS = os.getenv("ENABLE_DEV_ENDPOINTS", "false").lower() == "true"
 
 COURIER_WEBHOOK_SECRET = os.getenv("COURIER_WEBHOOK_SECRET", "dev-courier-secret")
+
+if not COURIER_WEBHOOK_SECRET:
+    raise RuntimeError("COURIER_WEBHOOK_SECRET must not be empty")
 
 class OrderItemIn(BaseModel):
     sku: str = Field(min_length=1, max_length=40)
@@ -94,7 +133,23 @@ def order_to_dict(order: Order) -> dict:
 
 @app.get("/health")
 def health_check():
+    """Liveness: the process is alive. It deliberately does not look at the database."""
     return {"status": "ok"}
+
+
+def check_database() -> None:
+    with engine.connect() as connection:
+        connection.execute(text("SELECT 1"))
+
+
+@app.get("/ready")
+def readiness_check():
+    """Readiness: the API can do its job right now, which needs the database."""
+    try:
+        check_database()
+    except Exception:
+        raise HTTPException(status_code=503, detail="database unavailable")
+    return {"status": "ready"}
 
 
 @app.get("/products")

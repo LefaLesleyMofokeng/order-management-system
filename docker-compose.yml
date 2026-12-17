@@ -1,3 +1,13 @@
+# Settings shared by every Python service. Containers find each other by service name.
+x-shop-env: &shop-env
+  DATABASE_URL: postgresql+psycopg://shop:${POSTGRES_PASSWORD}@db:5432/shop
+  REDIS_URL: redis://redis:6379/0
+  PAYMENT_PROVIDER_URL: http://provider:9000
+  COURIER_URL: http://courier:9100
+  COURIER_WEBHOOK_URL: http://api:8000/webhooks/courier
+  COURIER_WEBHOOK_SECRET: ${COURIER_WEBHOOK_SECRET}
+  LOG_FORMAT: json
+
 services:
   db:
     image: postgres:16-alpine
@@ -27,6 +37,84 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  migrate:
+    build: .
+    image: shop-app
+    command: python seed.py
+    environment:
+      <<: *shop-env
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build: .
+    image: shop-app
+    command: uvicorn main:app --host 0.0.0.0 --port 8000
+    environment:
+      <<: *shop-env
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  worker:
+    build: .
+    image: shop-app
+    command: celery -A celery_app worker --loglevel=info --concurrency=2
+    environment:
+      <<: *shop-env
+    depends_on:
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  background:
+    build: .
+    image: shop-app
+    command: python background.py
+    environment:
+      <<: *shop-env
+    depends_on:
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  provider:
+    build: .
+    image: shop-app
+    command: uvicorn provider:app --host 0.0.0.0 --port 9000
+    environment:
+      <<: *shop-env
+    ports:
+      - "127.0.0.1:9000:9000"
+    restart: unless-stopped
+
+  courier:
+    build: .
+    image: shop-app
+    command: uvicorn courier:app --host 0.0.0.0 --port 9100
+    environment:
+      <<: *shop-env
+    ports:
+      - "127.0.0.1:9100:9100"
+    restart: unless-stopped
 
 volumes:
   pg-data:

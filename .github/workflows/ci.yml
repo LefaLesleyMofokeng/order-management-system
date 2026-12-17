@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: shop
+          POSTGRES_PASSWORD: ci-password
+          POSTGRES_DB: shop_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U shop -d shop_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql+psycopg://shop:ci-password@127.0.0.1:5432/shop_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -v
+
+  end-to-end:
+    needs: tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Create the settings file
+        run: cp .env.example .env
+      - name: Start the whole system
+        run: docker compose up -d --build
+      - name: Wait for the API to be ready
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fs http://127.0.0.1:8000/ready; then exit 0; fi
+            sleep 2
+          done
+          echo "The API never became ready"
+          docker compose logs --no-color
+          exit 1
+      - run: pip install -r requirements.txt
+      - name: Smoke test
+        run: python smoke_test.py
+      - name: Check the invariants
+        run: |
+          sleep 5
+          python check_invariants.py
+      - name: Show the logs if something failed
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Shut down
+        if: always()
+        run: docker compose down -v
+
+        
